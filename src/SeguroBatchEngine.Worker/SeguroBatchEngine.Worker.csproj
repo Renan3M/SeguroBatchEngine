@@ -9,10 +9,14 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.8" />
+    <PackageReference Include="Microsoft.SemanticKernel" Version="1.82.0" />
+    <PackageReference Include="Polly" Version="8.9.1" />
     <PackageReference Include="StackExchange.Redis" Version="3.4.31" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\SeguroBatchEngine.Application\SeguroBatchEngine.Application.csproj" />
+    <ProjectReference Include="..\SeguroBatchEngine.Domain\SeguroBatchEngine.Domain.csproj" />
+    <ProjectReference Include="..\SeguroBatchEngine.Infrastructure\SeguroBatchEngine.Infrastructure.csproj" />
   </ItemGroup>
 </Project>
