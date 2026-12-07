@@ -1,7 +1,10 @@
+using System.Security.Cryptography;
 using SeguroBatchEngine.Application.Services;
 using SeguroBatchEngine.Domain.Interfaces;
 using SeguroBatchEngine.Infrastructure.Messaging;
 using SeguroBatchEngine.Infrastructure.Repositories;
+using SeguroBatchEngine.Infrastructure.Services;
+using StackExchange.Redis;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -21,7 +24,13 @@ var messageBus = await RabbitMqMessageBus.CreateAsync(
     password: "admin");
 builder.Services.AddSingleton<IMessageBus>(messageBus);
 
-// 3. Serviço de Orquestração do Pipeline
+// 3. Conexão Singleton com Redis (Idempotência)
+var redisConnection = builder.Configuration.GetConnectionString("Redis") ?? "localhost:6379";
+builder.Services.AddSingleton<IConnectionMultiplexer>(_ => ConnectionMultiplexer.Connect(redisConnection));
+builder.Services.AddSingleton<IIdempotencyService, RedisIdempotencyService>();
+builder.Services.AddSingleton<IBatchTrackerService, RedisBatchTrackerService>();
+
+// 4. Serviço de Orquestração do Pipeline
 builder.Services.AddScoped<BatchIngestionService>();
 
 var app = builder.Build();
@@ -34,24 +43,69 @@ if (app.Environment.IsDevelopment())
 
 app.MapGet("/ping", () => "Pong!").WithName("Ping");
 
-// 4. Endpoint de Ingestão em Streaming (sem carregar o arquivo inteiro na RAM)
-app.MapPost("/api/apolices/upload", async (IFormFile arquivo, BatchIngestionService ingestionService, CancellationToken ct) =>
+app.MapGet("/api/batches/{batchId:guid}", async (
+    Guid batchId,
+    IBatchTrackerService batchTracker) =>
+{
+    var status = await batchTracker.ObterStatusAsync(batchId);
+    return status is null
+        ? Results.NotFound(new { Mensagem = "Batch não encontrado ou expirado." })
+        : Results.Ok(status);
+})
+.WithName("ObterStatusBatch");
+
+// 5. Endpoint de Ingestão em Streaming com Idempotência de Lote (Camada 1)
+app.MapPost("/api/apolices/upload", async (
+    IFormFile arquivo,
+    BatchIngestionService ingestionService,
+    IIdempotencyService idempotencyService,
+    CancellationToken ct) =>
 {
     if (arquivo is null || arquivo.Length == 0)
         return Results.BadRequest("Envie um arquivo válido.");
 
-    var batchId = Guid.NewGuid();
-    await using var stream = arquivo.OpenReadStream();
-    
-    await ingestionService.ProcessarStreamAsync(stream, batchId, ct);
-
-    return Results.Accepted($"/api/batches/{batchId}", new
+    // Calcula o hash SHA-256 do conteúdo do arquivo
+    string fileHash;
+    using (var sha256 = SHA256.Create())
+    await using (var hashStream = arquivo.OpenReadStream())
     {
-        BatchId = batchId,
-        Mensagem = "Arquivo processado. Registros válidos salvos e exceções enviadas para fila de IA."
-    });
+        var hashBytes = await sha256.ComputeHashAsync(hashStream, ct);
+        fileHash = Convert.ToHexString(hashBytes);
+    }
+
+    var chaveLote = $"lote:hash:{fileHash}";
+    var loteNovo = await idempotencyService.TentarRegistrarChaveAsync(chaveLote, TimeSpan.FromHours(24));
+
+    if (!loteNovo)
+    {
+        return Results.Conflict(new
+        {
+            Mensagem = "Este arquivo de lote já foi processado recentemente.",
+            Hash = fileHash
+        });
+    }
+
+    var batchId = Guid.NewGuid();
+
+    try
+    {
+        await using var stream = arquivo.OpenReadStream();
+        await ingestionService.ProcessarStreamAsync(stream, batchId, ct);
+
+        return Results.Accepted($"/api/batches/{batchId}", new
+        {
+            BatchId = batchId,
+            Mensagem = "Arquivo processado. Registros válidos salvos e exceções enviadas para fila de IA."
+        });
+    }
+    catch
+    {
+        // Se ocorrer erro inesperado antes de concluir, libera a chave no Redis para permitir reenvio
+        await idempotencyService.RemoverChaveAsync(chaveLote);
+        throw;
+    }
 })
-.DisableAntiforgery() // Necessário para upload de arquivo via Swagger/Minimal API
+.DisableAntiforgery()
 .WithName("UploadApolices");
 
 app.Run();
